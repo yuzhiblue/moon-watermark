@@ -9,13 +9,14 @@
 ///   案例 C：真实分发来源（JPEG q85 转码后唯一命中）→ 锁定索引
 ///   案例 D：盲检测（溯源第一问：先判「是否被标记」再提取）
 ///   案例 E：结构图型虚警的两级修复（多对照 + 自标定显著性检验）
+///   案例 F：方差型虚警（无水印结构图）——局部暗信号判据兜底（v0.1.23）
 ///
 /// 用法：
 ///   moon run cmd/review
 fn main {
   println("================================================================")
   println(
-    "moon-watermark 溯源判定案例集（多对照信号 + 自标定，v0.1.18）",
+    "moon-watermark 溯源判定案例集（多对照信号 + 暗信号 + 自标定，v0.1.23）",
   )
   println(
     "点阵溯源的判定情形：原图干扰 / 候选歧义 / 真实分发来源 / 结构图型虚警",
@@ -27,6 +28,7 @@ fn main {
   case_c_real_distribution_source()
   case_d_blind_detection()
   case_e_structural_false_positive()
+  case_f_variance_false_positive()
 
   println("================================================================")
   println("判定规则速查（trace_dots 返回值语义）：")
@@ -383,7 +385,7 @@ fn case_e_structural_false_positive() -> Unit {
         "E2 残余虚警 seed=\{seed_b}：多对照(k=8)=\{c8} 仍 ≥0.4（目标点位自身偏斜，多对照无法消除）",
       )
       println(
-        "    calibrated=true 自标定：\{c8} 未显著高于本图 null 本底 + 0.15 → verify_dots=false（二级修复）",
+        "    calibrated=true 自标定：\{c8} 未显著高于本图 null 本底 + 0.05 → verify_dots=false（二级修复）",
       )
       println(
         "    verify_dots(calibrated=true)=\{@lib.verify_dots(grad, cs, calibrated=true)}",
@@ -395,12 +397,93 @@ fn case_e_structural_false_positive() -> Unit {
       )
   }
   println(
-    "结论：单对照在结构图型上存在 ~1.3% 虚警（1024 样本实测 13 例）；",
+    "结论：单对照在结构图型上存在 ~0.9% 虚警（1024 样本实测 9 例）；",
   )
   println(
-    "      多对照压至 0.5%，自标定压至 0.1%。残余虚警由显著性检验兜底——",
+    "      多对照压至 0.4%，自标定与暗信号三判据合取后压至 0。残余虚警由显著性检验兜底——",
   )
   println(
     "      机制的承诺边界以 cmd/calibrate 标定数据为准，不做绝对化表述。",
+  )
+}
+
+///|
+/// 案例 F：验收缺陷一的直接复现与修复（v0.1.23）。
+///
+/// 二值命中率判据只有 ≈8 个采样点（density 0.05 下每点非 0 即 1），方差极
+/// 大——干净的结构图能凭运气越过 0.4 阈值（修复过程中跑过 1800 样本一次性
+/// 扫描：51 例，UI 色块图型 19%；扫描工具未入库，可复现口径见 cmd/calibrate
+/// 实验三）。旧 `verify_dots` 默认又未开自标定，于是「无水印图被判通过」。
+/// 修复：新增**连续局部暗信号**判据（点位须呈「中心暗于紧邻环带」的孤立
+/// 暗斑形状，即 `embed_dots` 的落笔形状），并把 `calibrated` 默认改为 true。
+fn case_f_variance_false_positive() -> Unit {
+  println("")
+  println("--------------------------------------------------------------")
+  println(
+    "案例 F：无水印结构图的方差型虚警（二值判据 → 暗信号判据，v0.1.23）",
+  )
+  println("--------------------------------------------------------------")
+  let w = 200
+  let h = 150
+  let img = @lib.RgbaImage::new(w, h, 0xFF00_0000)
+  for y in 0..<h {
+    for x in 0..<w {
+      let n = 4
+      let idx = ((x / 30 + y / 30) * 7 + 3) % n
+      let v = 20 + idx * 200 / n
+      img.set_pixel(x, y, (0xFF << 24) | (v << 16) | (v << 8) | v)
+    }
+  }
+  println("输入：\{w}×\{h} UI 色块图（未嵌入任何水印）")
+  let mut seed = 0L
+  let mut found = false
+  for s in 1..<600 {
+    let cs = @lib.DotConfig::new(0.05, 3, s.to_int64(), 1.0, 0, 0)
+    if @lib.dot_contrast(img, cs) >= 0.4 {
+      seed = s.to_int64()
+      found = true
+      break
+    }
+  }
+  match found {
+    true => {
+      let cs = @lib.DotConfig::new(0.05, 3, seed, 1.0, 0, 0)
+      let c = @lib.dot_contrast(img, cs)
+      let sgn = @lib.dot_signal_contrast(img, cs)
+      println(
+        "F1 二值 contrast seed=\{seed}：\{c} ≥ 0.4 → 旧判定（仅此一项 + 未自标定）判 PASS（缺陷复现）",
+      )
+      println(
+        "F2 局部暗信号 contrast=\{sgn} < 25（色块边界是缓变台阶，非孤立暗斑）→ 暗信号判据拒判",
+      )
+      println(
+        "F3 verify_dots(calibrated=false)=\{@lib.verify_dots(img, cs, calibrated=false)}  verify_dots(默认)=\{@lib.verify_dots(img, cs)}",
+      )
+      println(
+        "F4 trace_dots 同图候选=\{@lib.trace_dots(img, [cs])}（-1 = 无候选达标，不误指来源）",
+      )
+    }
+    false =>
+      println(
+        "F1 本映射下 600 个 seed 内未复现二值判据虚警（合取判据已覆盖）",
+      )
+  }
+  println(
+    "结论：虚警率与真阳性率以 cmd/calibrate 的可复现实验为准——",
+  )
+  println(
+    "      实验三（16 图型 × 64 seed = 1024 干净样本）：单对照 9 例 →",
+  )
+  println(
+    "      多对照 4 例 → 自标定 0 例 → v0.1.23 默认（二值 + 暗信号 + 自标定）0 例；",
+  )
+  println(
+    "      实验五（4 平滑图型 × 4 seed × 5 种退化 = 80 已嵌入样本）：",
+  )
+  println(
+    "      无损 16/16、JPEG q85 16/16、缩放一半 15/16；旋转/裁切 0/16、0/16——",
+  )
+  println(
+    "      几何变换改变归一化网格参考尺寸，属点阵通道已文档化的拒绝域。",
   )
 }

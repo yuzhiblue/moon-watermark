@@ -32,3 +32,12 @@ moon-watermark 是 MoonBit 生态的**通用图像水印基础库**，打通"嵌
 ## 参考或依赖说明
 
 原创实现，不移植开源项目；依赖 MoonBit 社区基础包 `mizchi/image`（PNG/JPEG IO）与 `moonbitlang/x/fs`（CLI），与 Apache-2.0 兼容。Cjk16 字形数据派生自 Noto Sans CJK（Copyright 2014-2021 Adobe，SIL OFL 1.1）：仓库已附 `fonts/OFL-1.1.txt` 许可全文与 `THIRD_PARTY_NOTICES.md` 归属声明（未分发字体文件本身、未使用 Reserved Font Name），生成脚本入库可复现，库本身无运行时外部资源依赖。
+
+## 附记：正式验收反馈的修复（v0.1.23）
+
+以上正文为十一月提交时的快照。正式验收指出两个缺陷，已在 **v0.1.23** 修复并入库（详见 README「状态」与「溯源判定」章节）：
+
+- **缺陷一（无水印图被误判为通过）**：`verify_dots` 从单一二值命中率判据升级为**三条独立判据合取**——新增 `dot_signal_contrast`（连续局部暗信号：点位暗斑形状判据，局部自归一）、`calibrated` 默认由 `false` 改为 `true`（与 `trace_dots` 对齐）、自标定的零假设点集新增 `filter_pts` 剔除候选水印真实落点。实测（`cmd/calibrate` 可复现）：1024 张干净结构图上旧规则虚警 9 例 → 多对照 4 例 → 三判据合取 **0 例**；已嵌入图真阳性 47/80（非几何退化 47/48）。复现入口：`moon run cmd/review`（案例 F）、`moon run cmd/calibrate`（实验三 / 实验五）。
+- **缺陷二（两种嵌入方式同时用却报告成功、载荷已丢）**：`embed_all` 固定通道一序（可见全部先嵌 → 不可见最后）、新增 `tiled_cfg` 通道、LSB/DCT 互斥返回 `Err`，并在返回 `Ok` 前**从最终图像回读校验载荷**（`check_payloads`）——`Ok` 现在等价于「载荷确实可取回」。CLI `cmd_embed` 不再自行拼接顺序，报错即不写文件。复现入口：`moon run cmd/main -- embed a.png b.png --lsb UID-001 --dct UID-002`（报错且不产出文件）。
+- **复查发现的三条同类问题（同样已修 + 固定回归）**：局部暗信号的对齐半径实际是 ±2 而非文档承诺的 ±1（四角对齐下两窗不同心）；`dot_size` 无上限，极端值会让 `embed_dots` 分配 ≈ 8 GiB 并整数溢出（实测挂死测试套件），现限定 `[1,64]`、嵌入侧 `Err`、验证侧退化为空点集拒判；可见通道之间也会互相覆盖——密铺不透明平铺会把携带来源 seed 的点阵整幅刷白而 `embed_all` 仍报 `Ok`，现固定为**文本 → 平铺 → 点阵 → 不可见**并让 `check_payloads` 也自检点阵通道。复现入口：`moon run cmd/review`、`cmd/calibrate`（实验五）与 `dots_wbtest.mbt` / `embed_all_wbtest.mbt` 的 v0.1.23 测试组。
+- **当前质量门禁**：142 项测试全过（新增 19 项 v0.1.23 回归测试）、`moon info` 无公开接口变化、`moon check --target all --deny-warn` 零警告、`dots.mbt`/`verify.mbt`/`embed_all.mbt` 无未覆盖行、CI 绿。

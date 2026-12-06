@@ -206,7 +206,15 @@ fn dot_cfg_from_args(args : Array[String], opacity : Double) -> @lib.DotConfig {
 }
 
 ///|
-/// embed 子命令：读入图片 → 按 flag 嵌入水印 → 写出。
+/// embed 子命令：读入图片 → 按 flag 组合嵌入水印 → 写出。
+///
+/// v0.1.23：**全部通道改走 `embed_all`**（库层唯一实现），修掉此前 CLI
+/// 自行拼接调用顺序导致的「报告成功但载荷已丢」：
+/// - `--lsb` 与 `--dct` 同时给出时，曾只打 warning 后静默跳过 DCT 仍写文件；
+/// - `--tiled` 曾画在 LSB 之后，把 LSB 头部区整个盖掉仍打印 `saved:`。
+/// 现在：互斥通道直接报错退出（不写文件）；可见通道一律先于不可见
+/// 通道；且 `embed_all` 写后回读自检——只有载荷真能从最终图像取回
+/// 才会写文件并报告成功。
 fn cmd_embed(args : Array[String]) -> Unit {
   if args.length() < 4 {
     println("usage: moon run cmd/main -- embed <in> <out> [flags]")
@@ -214,6 +222,15 @@ fn cmd_embed(args : Array[String]) -> Unit {
   }
   let inp = args[2]
   let outp = args[3]
+  let lsb_text = flag_value(args, "--lsb")
+  let dct_text = flag_value(args, "--dct")
+  // 互斥通道必须显式失败：静默降级会让用户以为两个载荷都在图里
+  if lsb_text is Some(_) && dct_text is Some(_) {
+    println(
+      "error: --lsb and --dct are mutually exclusive (DCT rewrites luma, destroying LSB); output NOT written",
+    )
+    return
+  }
   match load_image(inp) {
     Err(e) => println("error: \{e}")
     Ok(img) => {
@@ -238,9 +255,6 @@ fn cmd_embed(args : Array[String]) -> Unit {
       let cell_h = if font_ok == "cjk16" { 16 } else { 7 }
       let ty = img.height - 8 - 2 * cell_h
       let ty_ok = if ty < 0 { 0 } else { ty }
-      // v0.1.20：任一子嵌入失败即标记，最终不写文件（避免保存"半成品"却
-      // 打印 saved: 误导用户以为水印已完整嵌入）。
-      let mut failed = false
       // --auto-shrink 对应 TextConfig.auto_shrink：超宽文本自动缩小字号适配，
       // 不传时保持默认 false（报错），与库 API 语义一致
       let tcfg = @lib.TextConfig::with_font(
@@ -253,84 +267,68 @@ fn cmd_embed(args : Array[String]) -> Unit {
         font_ok,
         auto_shrink=has_flag(args, "--auto-shrink"),
       )
-      match img.embed_text(tcfg) {
-        Ok(_) => ()
-        Err(e) => {
-          println(
-            "error: text embed failed: \{e} (consider --auto-shrink or shorter text)",
-          )
-          failed = true
-        }
-      }
       // 点阵溯源水印（默认 seed 42；--no-dots 关闭；--opacity 同时作用于点阵）
-      if !has_flag(args, "--no-dots") {
-        let dcfg = dot_cfg_from_args(args, opacity)
-        let _ = img.embed_dots(dcfg)
-      }
-      // 可选 LSB 不可见水印（与 DCT 互斥：DCT 重写亮度分量会破坏 LSB，先警告）
-      let has_lsb = flag_value(args, "--lsb") is Some(_)
-      let has_dct = flag_value(args, "--dct") is Some(_)
-      if has_lsb && has_dct {
-        println(
-          "warning: LSB and DCT are mutually exclusive (DCT rewrites luma, destroying LSB) — DCT skipped, LSB kept",
-        )
-      }
-      match flag_value(args, "--lsb") {
-        Some(payload) => {
-          let key = match flag_value(args, "--key") {
-            Some(v) => parse_int64_or(v, 0L)
-            None => 0L
-          }
-          match img.embed_invisible(payload_bytes(payload), key~) {
-            Ok(_) => ()
-            Err(e) => {
-              println("error: LSB embed failed: \{e}")
-              failed = true
-            }
-          }
-        }
-        None => ()
-      }
-      // 可选 DCT 域水印（--delta 控制量化步长，默认 24；纹理图抗 JPEG 建议加大）
-      match flag_value(args, "--dct") {
-        Some(payload) if !has_lsb => {
-          let delta = match flag_value(args, "--delta") {
-            Some(v) => parse_int_or(v, 24)
-            None => 24
-          }
-          match img.embed_dct(payload_bytes(payload), delta~) {
-            Ok(_) => ()
-            Err(e) => {
-              println("error: DCT embed failed: \{e}")
-              failed = true
-            }
-          }
-        }
-        _ => ()
-      }
-      // 可选平铺水印（与其余通道一致：失败即标记，不写出半成品）
-      match flag_value(args, "--tiled") {
-        Some(ttext) => {
-          let r = img.embed_tiled(
-            @lib.TiledConfig::new(ttext, 1, 40, 40, 0.25, 0xFF00_00FF, font~),
-          )
-          match r {
-            Ok(_) => ()
-            Err(e) => {
-              println("error: tiled embed failed: \{e}")
-              failed = true
-            }
-          }
-        }
-        None => ()
-      }
-      if failed {
-        println("error: one or more watermarks failed; output NOT written")
+      let dots = if has_flag(args, "--no-dots") {
+        None
       } else {
-        match save_image(img, outp) {
-          Ok(_) => println("saved: \{outp} (from \{inp})")
-          Err(e) => println("error: \{e}")
-        }
+        Some(dot_cfg_from_args(args, opacity))
+      }
+      // 平铺同为可见通道：由 embed_all 保证它先于不可见通道绘制
+      let tiled = match flag_value(args, "--tiled") {
+        Some(ttext) =>
+          Some(
+            @lib.TiledConfig::new(
+              ttext,
+              1,
+              40,
+              40,
+              0.25,
+              0xFF00_00FF,
+              font=font_ok,
+            ),
+          )
+        None => None
+      }
+      // --delta 控制 DCT 量化步长（默认 24；纹理图抗 JPEG 建议加大）
+      let delta = match flag_value(args, "--delta") {
+        Some(v) => parse_int_or(v, 24)
+        None => 24
+      }
+      // LSB 混淆密钥（默认 0L，与 verify-lsb 的默认一致）
+      let key = match flag_value(args, "--key") {
+        Some(v) => parse_int64_or(v, 0L)
+        None => 0L
+      }
+      let lsb_payload = match lsb_text {
+        Some(v) => Some(payload_bytes(v))
+        None => None
+      }
+      let dct_payload = match dct_text {
+        Some(v) => Some(payload_bytes(v))
+        None => None
+      }
+      let opts : @lib.EmbedOptions = {
+        text_cfg: Some(tcfg),
+        dot_cfg: dots,
+        tiled_cfg: tiled,
+        lsb_payload,
+        lsb_key: if lsb_payload is Some(_) {
+          Some(key)
+        } else {
+          None
+        },
+        dct_payload,
+        dct_delta: delta,
+      }
+      // 组合嵌入的唯一入口：内部保证通道顺序、失败即 Err，并做写后回读
+      // 自检——只有载荷真能从最终图像取回才 Ok，Ok 之后才写文件
+      match img.embed_all(opts) {
+        Err(e) => println("error: embed failed: \{e} (output NOT written)")
+        Ok(marked) =>
+          match save_image(marked, outp) {
+            Ok(_) => println("saved: \{outp} (from \{inp})")
+            Err(e) => println("error: \{e}")
+          }
       }
     }
   }

@@ -3,7 +3,10 @@ _build/
 target/
 target
 .mooncakes/
-.moonagent/__pycache__/
+.moonagent/
+.qoder/
+__pycache__/
+*.pyc
 # MoonBit 生成的接口文件（moon info / moon build 自动重建，无需提交）
 *.mbti
 pkg.generated.mbti

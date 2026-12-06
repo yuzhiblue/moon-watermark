@@ -32,6 +32,12 @@ fn main {
       let opts : @lib.EmbedOptions = {
         text_cfg: Some(tcfg),
         dot_cfg: Some(dcfg),
+        // 平铺（可见）与 DCT（不可见）同时启用：早期版本平铺后画、静默
+        // 踩掉载荷；现在可见通道全部先于不可见通道，且 embed_all 写后
+        // 回读自检，取不回就返回 Err。
+        tiled_cfg: Some(
+          @lib.TiledConfig::new("LIVE", 1, 40, 40, 0.25, 0xFF00_00FF),
+        ),
         lsb_payload: None,
         lsb_key: None,
         dct_payload: Some(payload),

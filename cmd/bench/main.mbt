@@ -38,6 +38,7 @@ fn main {
     let opts : @lib.EmbedOptions = {
       text_cfg: Some(tcfg),
       dot_cfg: Some(dcfg),
+      tiled_cfg: None,
       lsb_payload: Some(payload),
       lsb_key: Some(42L),
       dct_payload: None,

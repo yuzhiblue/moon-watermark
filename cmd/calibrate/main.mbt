@@ -3,8 +3,11 @@
 ///
 /// 实验一：单对照（controls=1，旧判据）在未嵌入图上的 contrast 分布 → 误报率基线。
 /// 实验二：多对照（controls=8，现行默认）在同一批样本上的误报率对比。
-/// 实验三：自标定显著性检验（多对照 + 本底对比）的误报率。
+/// 实验三：自标定显著性检验的误报率（多对照 + 本底对比），并同批测量
+/// v0.1.23 **现行默认判定**（二值 + 连续局部暗信号 + 自标定三判据合取）。
 /// 实验四：溯源锁定质量——1 真 + 8 相邻错误 seed，三类出口占比。
+/// 实验五：现行 shipped 默认判据在已嵌入图上的真阳性回收率（含 5 种退化），
+/// 用于量化第三级判据（局部暗信号）换取的虚警抑制需要付出多少真阳性。
 ///
 /// 全部样本与 seed 固定，输出可复现；判据均调用库内公开 API。
 let size : Int32 = 128
@@ -210,6 +213,7 @@ fn experiment_calibrated_fpr() -> Unit {
   )
   let set = image_set()
   let mut fpc = 0
+  let mut fpd = 0
   for i in 0..<set.length() {
     let (_, build) = set[i]
     let img = build()
@@ -222,9 +226,16 @@ fn experiment_calibrated_fpr() -> Unit {
           fpc = fpc + 1
         }
       }
+      // 现行 shipped 默认（库内真实实现，非本地复刻）
+      if @lib.verify_dots(img, cfg) {
+        fpd = fpd + 1
+      }
     }
   }
   println("自标定后 FPR=\{fpc}/1024")
+  println(
+    "现行默认（v0.1.23：二值 + 局部暗信号 + 自标定，三判据合取）FPR=\{fpd}/1024",
+  )
 }
 
 ///|
@@ -293,6 +304,95 @@ fn experiment_trace() -> Unit {
 }
 
 ///|
+/// 实验五的退化链路：0=无损 1=JPEG q85 2=缩放一半 3=旋转 5 度 4=裁上半幅。
+/// 返回 `None` 表示该退化链路本机不可用（如 JPEG 编解码失败），样本不计入分母。
+fn degrade(img : @lib.RgbaImage, mode : Int32) -> @lib.RgbaImage? {
+  match mode {
+    0 => Some(img)
+    1 =>
+      match img.encode_jpeg(85) {
+        Ok(j) =>
+          match @lib.decode_jpeg(j) {
+            Ok(d) => Some(d)
+            Err(_) => None
+          }
+        Err(_) => None
+      }
+    2 =>
+      Some(img.resize(img.width / 2, img.height / 2, @lib.SampleMode::Nearest))
+    3 => Some(img.rotate(5.0))
+    _ => Some(img.crop(0, 0, img.width, img.height / 2))
+  }
+}
+
+///|
+/// 实验五：现行 shipped 默认判据（三判据合取 + 自标定）在**已嵌入图**上的
+/// 真阳性回收率。背景取点阵通道的设计场景（平滑内容图型），每图型 4 个
+/// seed；同时给出「自标定余量放宽到 0.15/12.0」与「仅二值判据」两档对照，
+/// 用于量化第三级判据与余量取值各自付出的真阳性代价。
+fn experiment_true_positive() -> Unit {
+  println("")
+  println(
+    "实验五：已嵌入图真阳性（4 平滑图型 × 4 seed = 16 样本 × 5 种退化）",
+  )
+  println(
+    "现行默认=verify_dots（三判据合取）；宽余量=自标定余量 0.15/12.0；旧上限=仅二值 dot_contrast≥0.4",
+  )
+  let bgs : Array[@lib.RgbaImage] = [
+    uniform(160),
+    gradient_h(),
+    gradient_v(),
+    blocks(),
+  ]
+  let labels = [
+    "无损", "JPEG q85", "缩放一半", "旋转 5 度", "裁上半幅",
+  ]
+  for mode in 0..<5 {
+    let mut tp = 0
+    let mut wide = 0
+    let mut old = 0
+    let mut n = 0
+    for b in 0..<bgs.length() {
+      for s in 0..<4 {
+        let seed = 100L + b.to_int64() * 31L + s.to_int64() * 7L
+        let cfg = @lib.DotConfig::new(0.05, 3, seed, 1.0, 0, 0)
+        let marked = match bgs[b].embed_dots(cfg) {
+          Ok(m) => m
+          Err(_) => continue
+        }
+        let img = match degrade(marked, mode) {
+          Some(d) => d
+          None => continue
+        }
+        n = n + 1
+        if @lib.verify_dots(img, cfg) {
+          tp = tp + 1
+        }
+        if @lib.verify_dots(
+            img,
+            cfg,
+            significance_margin=0.15,
+            signal_margin=12.0,
+          ) {
+          wide = wide + 1
+        }
+        if @lib.dot_contrast(img, cfg, controls=8) >= 0.4 {
+          old = old + 1
+        }
+      }
+    }
+    println(
+      "\{labels[mode]}：现行默认 \{tp}/\{n}  宽余量 \{wide}/\{n}  仅二值判据 \{old}/\{n}",
+    )
+  }
+  println("")
+  println(
+    "注：旋转/裁剪改变归一化网格的参考尺寸，属点阵通道已文档化的拒绝域；",
+  )
+  println("    本实验如实报数，不作为通道能力宣传。")
+}
+
+///|
 /// 主入口
 fn main {
   println("================================================================")
@@ -303,4 +403,5 @@ fn main {
   experiment_fpr()
   experiment_calibrated_fpr()
   experiment_trace()
+  experiment_true_positive()
 }
